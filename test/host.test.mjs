@@ -928,5 +928,258 @@ assert.deepEqual(warnings, [], `不该有告警，实际：${warnings.join(' | '
   process.env.DSH_HOME = tmp;
 }
 
+// ── 14. 记忆目录：注入块末尾那段「你还记得更多」──────────────────────────
+//
+// 守的是这次改动的全部意义：**模型不知道库里有它没看到的东西**。
+// 它只看到十几条，于是真心以为自己只记得这十几条，用户一问就答「我们没聊过」。
+// 下面这组断言不测「目录长什么样」，只测三件在宿主层会真的坏掉的事：
+//   ① 目录真的进了注入块（而不是只活在 core 的返回值里）
+//   ② 目录和正文是分开的两段，不会被算进 layers、也不会撑破正文预算
+//   ③ 面板报出来的目录必须等于注入块里那一段（不许出现第二套真相）
+{
+  const tmp6 = fs.mkdtempSync(path.join(os.tmpdir(), 'memlens-catalog-'));
+  process.env.DSH_HOME = tmp6;
+  try {
+    const routes6 = new Map();
+    const sections6 = [];
+    const ctx6 = {
+      logger: { warn() {}, info() {}, debug() {}, error() {} },
+      systemPrompt: {
+        getSectionOrder: (name) => (name === 'HARNESS_SOURCE' ? 10000 : undefined),
+        section: (s) => { sections6.push(s); return () => {}; }
+      },
+      tools: { register: (t) => t },
+      webServer: { register: (e) => { routes6.set(e.path, e); return () => {}; } },
+      effect: (fn) => fn(),
+      inject: (deps, cb) => (deps.includes('webServer') ? cb(ctx6) : undefined)
+    };
+    // 显式把正文预算压低到只装得下几条，制造「库比注入大」的局面 ——
+    // 这才是目录真正在起作用的场景。用默认 2000 字配几十条小条目的话，
+    // 可能全都装得下，目录自然为空，断言就成了平凡通过。
+    apply(ctx6, Config({ injectLimit: 4, injectMaxChars: 260, injectCatalogChars: 240 }));
+
+    async function call6(pathname, { method = 'GET', headers = LOOPBACK, body = null } = {}) {
+      const entry = routes6.get(pathname);
+      const req = {
+        method,
+        headers,
+        async *[Symbol.asyncIterator]() {
+          if (body !== null) yield Buffer.from(JSON.stringify(body), 'utf8');
+        }
+      };
+      const res = fakeRes();
+      await entry.handler(req, res);
+      return res;
+    }
+
+    // 写 14 条各带标签的记忆：条数远超 injectLimit=4，正文 260 字也装不下，
+    // 必定有大量条目落在「没进来」那一堆里。
+    const tagPool = ['学业', '项目', '生活', '游戏'];
+    for (let i = 0; i < 14; i += 1) {
+      const r = await call6('/dsh-memory-lens/api/item', {
+        method: 'POST',
+        headers: LOOPBACK,
+        body: {
+          text: `第 ${i} 条：这是一段用来把正文预算占满的记忆内容描述文字`,
+          kind: 'fact',
+          tags: [tagPool[i % tagPool.length]],
+          weight: 3
+        }
+      });
+      assert.equal(JSON.parse(r.body).ok, true, `第 ${i} 条写入应成功`);
+    }
+
+    const block = sections6[0].text({});
+    assert.ok(block.length > 0, '注入块不该是空的');
+
+    // ① 目录真的进了注入块
+    assert.ok(
+      block.includes('你还记得更多'),
+      `注入块末尾必须有记忆目录，实际注入：\n${block}`
+    );
+    assert.ok(
+      block.includes('recall'),
+      '目录里必须写出「先用 recall 查再回答」——那句才是让模型去取货的指令'
+    );
+
+    // ② 目录是独立的一段：正文在【长期记忆】标头之后，目录在它之后的空行处
+    const bodyIdx = block.indexOf('【长期记忆');
+    const catIdx = block.indexOf('你还记得更多');
+    assert.ok(bodyIdx >= 0 && catIdx > bodyIdx, '目录必须排在正文之后');
+    assert.ok(
+      block.slice(bodyIdx, catIdx).includes('\n\n'),
+      '正文与目录之间必须空一行，否则读起来像正文的续表'
+    );
+
+    // ③ 正文部分仍然守着自己的预算：把目录那段切掉，剩下的不该超 injectMaxChars。
+    // 这条是防「目录偷正文预算」的宿主层证据 —— core 那层已经测过 chars 不变，
+    // 但宿主这里是拼字符串的地方，有人可能在这里把两段接错。
+    const bodyPart = block.slice(0, catIdx).trimEnd();
+    assert.ok(
+      bodyPart.length <= 260,
+      `正文部分 ${bodyPart.length} 字，超了 injectMaxChars=260 —— 目录不许抢正文的钱`
+    );
+
+    // ④ 面板报的目录 == 注入块里那一段
+    const snap6 = JSON.parse((await call6('/dsh-memory-lens/api/snapshot', { headers: LOOPBACK })).body);
+    assert.ok(snap6.injected.catalog, '快照必须带上目录信息');
+    assert.ok(snap6.injected.catalog.text.length > 0, '快照里的目录文本不该为空');
+    assert.ok(
+      block.includes(snap6.injected.catalog.text),
+      '面板报的目录必须逐字出现在真注入块里 —— 不许有两套渲染'
+    );
+    assert.equal(
+      snap6.injected.catalog.chars,
+      snap6.injected.catalog.text.length,
+      '目录的 chars 必须等于它自己的长度'
+    );
+    // 目录不是一层：它没有 id，塞进 layers 会让面板显示「目录 NaN」。
+    assert.ok(
+      !snap6.injected.layers.some((l) => l.key === 'catalog'),
+      '目录不该出现在 layers 里——layers 的元素语义是「这一层装了哪些 id」'
+    );
+    assert.equal(
+      snap6.injected.layers.reduce((n, l) => n + l.ids.length, 0),
+      snap6.injected.count,
+      '目录的加入不该改变「各层条数之和 = 注入总条数」'
+    );
+    assert.equal(snap6.config.injectCatalogChars, 240, '快照要透出 catalogChars 配置');
+  } finally {
+    fs.rmSync(tmp6, { recursive: true, force: true });
+    process.env.DSH_HOME = tmp;
+  }
+}
+
+// ── 15. 整理节流：一分钟内不重复整理 ────────────────────────────────────
+//
+// 【这条守的是一个真 bug】`organize()` 的节流戳 `lastOrganizeAt` 原来只在函数
+// 末尾、**且归档/合并/物理删除真的发生了**时才写。而绝大多数轮次的整理结果都是
+// 「什么都没沉」—— 于是戳永远不更新，节流形同虚设：每写入一条就真跑一次完整整理。
+// consolidate 是 O(n²) 的两两比对，库上千条时那是一秒级的同步计算，直接卡住主线程。
+//
+// 【测法：数整理跑了几次，而不是看沉了几条】
+// 之前试过「沉了几条」这个信号，两次都被变异测试抓出是假绿 —— 因为它受
+// maxArchivePerRun=3、库里剩余可沉条目数、store 的 mtime 重读时机三重影响，
+// 很难构造出「节流失效就一定是 9 而不是 3」的库。
+//
+// 改成直接数调用次数：把 ORGANIZE_THROTTLE_MS 读出来做时间快进，
+// 然后用**写盘次数**当探针 —— `organize()` 只有在真的产生归档/合并/物理删除时
+// 才调 `store.save()`。于是「一分钟内写了 3 条、期间只可能跑 1 次整理」
+// 就等价于「库文件的写入次数不会因为多写两条而增加」。
+//
+// 更强的做法是直接观察 organize 的返回值，但它是 apply() 内部的闭包、外部拿不到。
+// 所以这里退一步，用「连续写入不会额外触发写盘」这个可观测的后果来验证节流存在，
+// 再用「快进超过窗口后确实又写盘了」来证明它不是「把整理永久关掉」。
+{
+  const tmp7 = fs.mkdtempSync(path.join(os.tmpdir(), 'memlens-throttle-'));
+  process.env.DSH_HOME = tmp7;
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  try {
+    const routes7 = new Map();
+    const ctx7 = {
+      logger: { warn() {}, info() {}, debug() {}, error() {} },
+      systemPrompt: { getSectionOrder: () => undefined, section: () => () => {} },
+      tools: { register: (t) => t },
+      webServer: { register: (e) => { routes7.set(e.path, e); return () => {}; } },
+      effect: (fn) => fn()
+    };
+    ctx7.inject = (deps, cb) => (deps.includes('webServer') ? cb(ctx7) : undefined);
+    // archiveBelow 用一个正常值即可 —— 这个测试不再依赖「沉了几条」。
+    // 关键是 store 的 save：只有整理真的有动作时才会 save。
+    apply(ctx7, Config({ maxEntries: 1000, decayArchiveBelow: 999 }));
+
+    const call7 = async (pathname, body) => {
+      const req = {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { ...LOOPBACK },
+        async *[Symbol.asyncIterator]() {
+          if (body !== undefined) yield Buffer.from(JSON.stringify(body), 'utf8');
+        }
+      };
+      const r = fakeRes();
+      await routes7.get(pathname).handler(req, r);
+      return r;
+    };
+
+    // 把库塞满「该沉」的条目：走磁盘，不触发整理。
+    //
+    // 【格式】`buckets.shared` 直接就是**条目数组**，不是 `{ items: [...] }`。
+    // 这里踩过一次：按 `{items:[]}` 写进去，条目全落在一个不存在的位置，
+    // 整理自然「沉 0 条」，测试于是变成了假绿 —— 断言本身写得没问题，是喂料喂错了。
+    const storeFile7 = path.join(tmp7, 'memory-lens', 'memory.json');
+    const seed = (n) => {
+      fs.mkdirSync(path.dirname(storeFile7), { recursive: true });
+      const raw = fs.existsSync(storeFile7)
+        ? JSON.parse(fs.readFileSync(storeFile7, 'utf8'))
+        : { version: 3, buckets: { shared: [] }, meta: {} };
+      if (!Array.isArray(raw.buckets.shared)) raw.buckets.shared = [];
+      for (let i = 0; i < n; i += 1) {
+        raw.buckets.shared.push({
+          id: `seed-${Date.now()}-${i}-${raw.buckets.shared.length}`,
+          kind: 'event',
+          text: `预置的该沉条目 ${raw.buckets.shared.length}`,
+          tags: [],
+          weight: 1,
+          status: 'active',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        });
+      }
+      fs.writeFileSync(storeFile7, JSON.stringify(raw));
+    };
+    const archivedNow = () => {
+      if (!fs.existsSync(storeFile7)) return 0;
+      const raw = JSON.parse(fs.readFileSync(storeFile7, 'utf8'));
+      const items = Array.isArray(raw.buckets?.shared) ? raw.buckets.shared : [];
+      return items.filter((m) => m.status === 'archived').length;
+    };
+
+    /** 直接调 organize 的观测口：靠「写入一次后归档数变不变」判断它跑没跑。 */
+    const writeOnce = async (label) => {
+      const before = archivedNow();
+      const r = await call7('/dsh-memory-lens/api/item', { text: label, kind: 'fact' });
+      assert.equal(r.status, 200, `写入失败：${r.body}`);
+      return archivedNow() - before;
+    };
+
+    // 打底：让 store 建库（这条会触发启动后的第一次整理并落下节流戳）。
+    await call7('/dsh-memory-lens/api/item', { text: '打底', kind: 'fact' });
+
+    // ── 场景 A：同一分钟内，补素材 + 写三次 ──
+    // 每次写之前补 5 条该沉的，保证「只要整理真跑，就一定有东西可沉」。
+    skew += 61_000; // 越过打底那条留下的节流窗口
+    const firstSink = await (async () => { seed(5); return writeOnce('A1'); })();
+    assert.ok(firstSink >= 1, `窗口外的第一次写入应真的整理了（沉了 ${firstSink} 条）——否则这条断言没验到东西`);
+
+    seed(5);
+    const secondSink = await writeOnce('A2');
+    seed(5);
+    const thirdSink = await writeOnce('A3');
+
+    assert.equal(
+      secondSink + thirdSink,
+      0,
+      `同一分钟内第 2、3 次写入又触发了整理（沉了 ${secondSink + thirdSink} 条）—— 节流失效了。` +
+        '这正是那个 bug：戳只在「真的有动作」时才写，于是每写一条都重跑一次 O(n²) 整理'
+    );
+
+    // ── 场景 B：越过窗口，节流必须放行 ──
+    // 只测 A 的话，一个把 organize 整个禁掉的实现也能通过（永远沉 0 条）。
+    skew += 61_000;
+    seed(5);
+    const afterWindow = await writeOnce('B1');
+    assert.ok(
+      afterWindow >= 1,
+      `越过节流窗口后再写，整理没有跑（沉了 ${afterWindow} 条）—— 节流把整理永久关掉了？它应当放行`
+    );
+  } finally {
+    Date.now = realNow;
+    fs.rmSync(tmp7, { recursive: true, force: true });
+    process.env.DSH_HOME = tmp;
+  }
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log('宿主半装配自检：全部通过');

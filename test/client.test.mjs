@@ -426,6 +426,43 @@ assert.ok(
   '「快过期」的数量必须来自 soon.length（按实际算），不能写死'
 );
 
+// ⑪ 记忆目录：必须说清「它不占正文预算」，且不许被当成第五层。
+//
+// 这一段是给用户看的，不是给 agent 看的，所以它要回答的是用户看到注入原文末尾
+// 多出一段标签云时会问的两个问题：「这是什么」「它是不是抢了我记忆的位置」。
+// 第二个问题尤其要正面回答 —— 用户真正担心的是「加了目录之后是不是少记了一条」。
+{
+  // 定位必须落在**渲染处**而不是 CSS 处 —— `memlens-catalog-note` 这个名字在
+  // 样式表里先出现一次，从那里往后截 2600 字全是别的组件的样式，断言会因为
+  // 「找不到文案」而误报。（这条断言自己被抓过一次。）
+  const catAt = SRC.indexOf('injected.catalog && injected.catalog.text');
+  assert.ok(catAt > 0, 'lib/client.js 里必须有记忆目录的说明卡渲染分支');
+  const catSlice = SRC.slice(catAt, catAt + 2600);
+  assert.ok(
+    catSlice.includes('不占正文预算'),
+    '目录说明必须写出「不占正文预算」——用户看到多一段文字，第一个念头就是「那我的记忆是不是被挤掉了」'
+  );
+  assert.ok(
+    catSlice.includes('recall'),
+    '目录说明要讲清它的用处是「让 agent 知道自己还有哪些没看到、聊到会主动 recall」，而不是只说「这是目录」'
+  );
+  // 反面：目录**不是**一层。它没有 id 列表，塞进 layers 渲染会让面板显示「目录 NaN」。
+  assert.ok(
+    !/memlens-layer-chip\s+catalog/.test(SRC),
+    '目录不许做成 layer-chip —— 它不是一层，没有条数可显示'
+  );
+  assert.ok(
+    !catSlice.includes('layer.ids'),
+    '目录说明卡不许去读 layer.ids（它不在 layers 里）'
+  );
+  // 面板不许自己重渲染一份目录文本：宿主已经把目录拼进 injected.block 了，
+  // 再渲染一遍就是两套真相，而「面板显示的 == 真注入的」是这套系统的底线。
+  assert.ok(
+    !catSlice.includes('catalog.text}') && !/h\('div'[^)]*catalog\.text\s*\)/.test(catSlice),
+    '面板不许把 catalog.text 当正文再渲染一遍 —— 原文已经在 injected.block 里了'
+  );
+}
+
 // ── 断言 7：包清单与产物对得上 ──────────────────────────────────────────
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 assert.equal(pkg.name, 'dsh-memory-lens');

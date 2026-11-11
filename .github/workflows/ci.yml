@@ -42,6 +42,7 @@ jobs:
           node --check test/host.test.mjs
           node --check test/tools.test.mjs
           node --check test/client.test.mjs
+          node --check test/inject-catalog.test.mjs
           node --check test/_dsh-tools-stub.mjs
 
       - name: Host half self-check
@@ -52,6 +53,12 @@ jobs:
 
       - name: Client half self-check
         run: node test/client.test.mjs
+
+      # 记忆目录（注入第五段）与钉住豁免的回归。单独一步而不是并进 host：
+      # 它测的是 core 的纯函数（目录渲染的确定性、字数上限、两条自动下架的豁免），
+      # 失败时能一眼看出是 core 退化了，而不是宿主装配出了岔子。
+      - name: Memory catalog self-check
+        run: node test/inject-catalog.test.mjs
 
       # 打包一次，确认 npm 包里确实带上了 README 引用的截图 —— 少了它，
       # npm 页面上的说明会有一个裂图。
